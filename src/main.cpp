@@ -12,7 +12,9 @@
 #include <wincrypt.h>
 #include <shellapi.h>
 #include <timeapi.h>
+#include <commdlg.h>
 
+#pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "wininet.lib")
@@ -49,7 +51,7 @@ namespace
 
     constexpr target_t kTargets[] =
     {
-        { "botox",     "gumballpanties-sudo/botox",     L"csgo.exe",     "",    true  },
+        { "botox csgo",     "gumballpanties-sudo/botox",     L"csgo.exe",     "",    true  },
         { "botox tf2", "gumballpanties-sudo/botox-tf2", L"tf_win64.exe", "tf2", false },
         { "botox css", "gumballpanties-sudo/botox-css", L"cstrike_win64.exe", "css", false },
     };
@@ -102,6 +104,47 @@ namespace
         }
         CloseHandle(file);
         return ok;
+    }
+
+    bool IsDir(const char* path)
+    {
+        const DWORD a = GetFileAttributesA(path);
+        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    // local slot stores a folder: pick the newest *.dll in it fresh each inject,
+    // so a rebuilt dll is loaded without re-adding. a plain file path passes through.
+    bool ResolveLocalDll(const char* src, char* out, size_t cap)
+    {
+        if (!IsDir(src))
+        {
+            lstrcpynA(out, src, (int)cap);
+            return true;
+        }
+
+        char glob[MAX_PATH * 2];
+        snprintf(glob, sizeof(glob), "%s\\*.dll", src);
+
+        WIN32_FIND_DATAA fd{};
+        HANDLE h = FindFirstFileA(glob, &fd);
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        char best[MAX_PATH * 2] = {};
+        FILETIME best_t{};
+        do
+        {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (best[0] == 0 || CompareFileTime(&fd.ftLastWriteTime, &best_t) > 0)
+            {
+                best_t = fd.ftLastWriteTime;
+                snprintf(best, sizeof(best), "%s\\%s", src, fd.cFileName);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+
+        if (best[0] == 0) return false;
+        lstrcpynA(out, best, (int)cap);
+        return true;
     }
 
     bool Sha256File(const char* path, char out[65])
@@ -852,7 +895,14 @@ static float g_dpi = 100.0f;
 static float g_accent[3] = { 129 / 255.0f, 99 / 255.0f, 251 / 255.0f };
 
 static float g_scale = 1.0f;
-static float kBandH, kBottomBandH, kPad, kGap, kItemH, kRounding, kWindowRounding;
+static float kBandH, kBottomBandH, kPad, kGap, kItemH, kTabH, kRounding, kWindowRounding;
+
+struct local_dll_t
+{
+    std::string path;
+    std::string exe;
+};
+static std::vector<local_dll_t> g_local;
 
 static float S(float v) { return v * g_scale; }
 
@@ -864,6 +914,7 @@ static void UpdateMetrics()
     kPad = ImFloor(S(8.0f));
     kGap = ImFloor(S(6.0f));
     kItemH = ImFloor(S(24.0f));
+    kTabH = ImFloor(S(20.0f));
     kRounding = S(3.0f);
     kWindowRounding = S(5.0f);
 }
@@ -879,7 +930,7 @@ static float ChromeButtonX(float right_edge, int index)
 
 static int WindowH()
 {
-    return (int)(kBandH + kPad + (kPad * 2.0f + kItemH * kTargetCount + kGap * (kTargetCount - 1)) + kPad + kItemH + kPad + kBottomBandH);
+    return (int)(kBandH + kPad + kTabH + kGap + (kPad * 2.0f + kItemH * kTargetCount + kGap * (kTargetCount - 1)) + kPad + kItemH + kPad + kBottomBandH);
 }
 
 static bool ConfigPath(char* out, size_t cap)
@@ -899,12 +950,16 @@ static void LoadSettings()
     FILE* f = nullptr;
     if (!ConfigPath(path, sizeof(path)) || fopen_s(&f, path, "r") != 0 || !f) return;
 
-    char line[128];
+    char line[MAX_PATH * 2 + 128];
     while (fgets(line, sizeof(line), f))
     {
+        line[strcspn(line, "\r\n")] = 0;
         float dpi = 0.0f;
         int r = 0, g = 0, b = 0;
-        if (sscanf_s(line, "dpi=%f", &dpi) == 1)
+        const char* bar = strchr(line, '|');
+        if (strncmp(line, "local=", 6) == 0 && bar && bar > line + 6 && bar[1])
+            g_local.push_back({ bar + 1, std::string(line + 6, (size_t)(bar - line - 6)) });
+        else if (sscanf_s(line, "dpi=%f", &dpi) == 1)
             g_dpi = ImClamp(dpi, 25.0f, 200.0f);
         else if (sscanf_s(line, "accent=%d %d %d", &r, &g, &b) == 3)
         {
@@ -923,6 +978,8 @@ static void SaveSettings()
     if (!ConfigPath(path, sizeof(path)) || fopen_s(&f, path, "w") != 0 || !f) return;
     fprintf(f, "dpi=%.0f\naccent=%d %d %d\n", g_dpi,
             (int)(g_accent[0] * 255.0f + 0.5f), (int)(g_accent[1] * 255.0f + 0.5f), (int)(g_accent[2] * 255.0f + 0.5f));
+    for (const local_dll_t& d : g_local)
+        fprintf(f, "local=%s|%s\n", d.exe.c_str(), d.path.c_str());
     fclose(f);
 }
 
@@ -1098,6 +1155,18 @@ static float g_settings_fade = 0.0f;
 static bool g_scale_dirty = false;
 
 static int g_target = 0;
+static int g_tab = 0;
+static int g_local_sel = 0;
+
+// filled by ui before worker starts; ui does not touch it while g_injecting
+struct inject_job_t
+{
+    int          target;
+    std::string  dll;
+    std::wstring exe;
+    std::string  label;
+};
+static inject_job_t g_job;
 static volatile LONG g_release_state[kTargetCount] = {};
 static char g_release_date[kTargetCount][32] = {};
 
@@ -1131,32 +1200,47 @@ static const char* ReleaseLabel(int i)
 
 static DWORD WINAPI InjectionWorkerThread(LPVOID param)
 {
-    const int ti = (int)(INT_PTR)param;
-    const target_t& target = kTargets[ti];
+    (void)param;
+    const inject_job_t job = g_job;
+    const bool manual_map = job.target >= 0 && kTargets[job.target].manual_map;
+    const wchar_t* exe = job.exe.c_str();
 
-    g_inject_stage = "downloading";
     char dll_path[MAX_PATH * 2] = {};
-    if (!EnsureBotoxDll(target, dll_path, sizeof(dll_path), g_inject_err, sizeof(g_inject_err)))
+    if (job.target >= 0)
     {
-        InterlockedExchange(&g_inject_state, 3);
-        return 0;
+        g_inject_stage = "downloading";
+        if (!EnsureBotoxDll(kTargets[job.target], dll_path, sizeof(dll_path), g_inject_err, sizeof(g_inject_err)))
+        {
+            InterlockedExchange(&g_inject_state, 3);
+            return 0;
+        }
+    }
+    else
+    {
+        if (!ResolveLocalDll(job.dll.c_str(), dll_path, sizeof(dll_path)) ||
+            !FileHasData(dll_path) || !ValidPeFile(dll_path))
+        {
+            lstrcpynA(g_inject_err, "no valid dll in folder", sizeof(g_inject_err));
+            InterlockedExchange(&g_inject_state, 3);
+            return 0;
+        }
     }
 
     g_inject_stage = "waiting for game";
-    DWORD pid = FindProcessId(target.exe);
+    DWORD pid = FindProcessId(exe);
     if (pid == 0)
     {
         g_inject_stage = "start the game";
         for (int i = 0; i < 1800 && pid == 0; ++i)
         {
             Sleep(100);
-            pid = FindProcessId(target.exe);
+            pid = FindProcessId(exe);
         }
     }
 
     if (pid == 0)
     {
-        snprintf(g_inject_err, sizeof(g_inject_err), "%ls process not found", target.exe);
+        snprintf(g_inject_err, sizeof(g_inject_err), "%ls process not found", exe);
         InterlockedExchange(&g_inject_state, 3);
         return 0;
     }
@@ -1164,11 +1248,11 @@ static DWORD WINAPI InjectionWorkerThread(LPVOID param)
     bool ready = false;
     for (int i = 0; i < 900; ++i)
     {
-        DWORD cur_pid = FindProcessId(target.exe);
+        DWORD cur_pid = FindProcessId(exe);
         if (cur_pid != 0 && cur_pid != pid)
             pid = cur_pid;
 
-        if (IsGameReady(pid))
+        if (job.target >= 0 ? IsGameReady(pid) : FindGameWindow(pid) != nullptr)
         {
             ready = true;
             break;
@@ -1187,7 +1271,7 @@ static DWORD WINAPI InjectionWorkerThread(LPVOID param)
     g_inject_stage = "injecting";
 
     char map_err[256] = {};
-    bool ok = target.manual_map && ManualMapInject(pid, dll_path, map_err, sizeof(map_err));
+    bool ok = manual_map && ManualMapInject(pid, dll_path, map_err, sizeof(map_err));
     if (!ok)
     {
         char std_err[256] = {};
@@ -1195,7 +1279,7 @@ static DWORD WINAPI InjectionWorkerThread(LPVOID param)
         {
             ok = true;
         }
-        else if (target.manual_map)
+        else if (manual_map)
         {
             snprintf(g_inject_err, sizeof(g_inject_err), "map: %s | std: %s",
                      map_err[0] ? map_err : "failed",
@@ -1300,7 +1384,7 @@ static void DrawStatusScreen(HWND hwnd)
 
     const LONG state = InterlockedCompareExchange(&g_inject_state, 0, 0);
     const char* text = g_inject_stage;
-    const char* sub = kTargets[g_target].label;
+    const char* sub = g_job.label.c_str();
     ImU32 sub_col = IM_COL32(120, 120, 120, 255);
     const bool busy = state == 1;
 
@@ -1365,6 +1449,89 @@ static void DrawStatusScreen(HWND hwnd)
     }
 }
 
+static std::string FileName(const std::string& path, bool strip_ext)
+{
+    const size_t slash = path.find_last_of("\\/");
+    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    const size_t dot = name.find_last_of('.');
+    if (strip_ext && dot != std::string::npos && dot > 0) name.resize(dot);
+    return name;
+}
+
+static std::wstring Widen(const std::string& s)
+{
+    std::wstring w(MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, nullptr, 0), L'\0');
+    if (!w.empty()) MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, &w[0], (int)w.size());
+    if (!w.empty()) w.pop_back();
+    return w;
+}
+
+static bool PickFile(HWND hwnd, const char* filter, const char* title, char* out, DWORD cap)
+{
+    out[0] = 0;
+    OPENFILENAMEA ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = out;
+    ofn.nMaxFile = cap;
+    ofn.lpstrTitle = title;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    const bool ok = GetOpenFileNameA(&ofn) != 0;
+    // modal dialog eats the button-up, imgui would think mouse is still held
+    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    return ok;
+}
+
+static void AddLocalDll(HWND hwnd)
+{
+    char dll[MAX_PATH]{}, exe[MAX_PATH]{};
+    if (!PickFile(hwnd, "dll\0*.dll\0", "pick dll", dll, MAX_PATH)) return;
+    if (!PickFile(hwnd, "game exe\0*.exe\0", "pick game exe to inject into", exe, MAX_PATH)) return;
+    // store dll's dir; worker loads newest dll there each inject
+    if (char* slash = strrchr(dll, '\\')) *slash = 0;
+    g_local.push_back({ dll, FileName(exe, false) });
+    g_local_sel = (int)g_local.size() - 1;
+    SaveSettings();
+}
+
+static void DrawPlus(ImDrawList* dl, const ImVec2& c, float arm, ImU32 col)
+{
+    const float t = ImMax(1.0f, ImFloor(S(1.0f)));
+    const ImVec2 o(ImFloor(c.x), ImFloor(c.y));
+    dl->AddRectFilled(ImVec2(o.x - arm, o.y - t), ImVec2(o.x + arm, o.y + t), col);
+    dl->AddRectFilled(ImVec2(o.x - t, o.y - arm), ImVec2(o.x + t, o.y + arm), col);
+}
+
+// row chrome shared by both tabs; returns hovered
+static bool DrawRow(ImDrawList* dl, const ImVec2& rmin, const ImVec2& rmax, float& hover, float& lit, bool selected,
+                    const char* label, const char* right, bool clip = false)
+{
+    const float dt = ImGui::GetIO().DeltaTime;
+    const bool hov = !g_settings_open && ImGui::IsMouseHoveringRect(rmin, rmax, clip);
+    hover = Approach(hover, hov ? 1.0f : 0.0f, 18.0f, dt);
+    lit = Approach(lit, selected ? 1.0f : 0.0f, 14.0f, dt);
+
+    dl->AddRectFilled(rmin, rmax, IM_COL32(25, 25, 25, 255), kRounding);
+    dl->AddRect(rmin, rmax, IM_COL32(50, 50, 50, 100), kRounding);
+    FadedLine(dl, rmin.x, rmax.y - 1.0f, rmax.x - rmin.x, lit);
+
+    const float h = rmax.y - rmin.y;
+    if (label)
+    {
+        const ImVec2 ls = g_font_bold->CalcTextSizeA(g_font_bold->FontSize, FLT_MAX, 0.0f, label);
+        dl->AddText(g_font_bold, g_font_bold->FontSize, ImVec2(rmin.x + kPad, ImFloor(rmin.y + (h - ls.y) * 0.5f)),
+                    TextCol(hover, lit), label);
+    }
+    if (right)
+    {
+        const ImVec2 rs = g_font_ui->CalcTextSizeA(g_font_ui->FontSize, FLT_MAX, 0.0f, right);
+        dl->AddText(g_font_ui, g_font_ui->FontSize, ImVec2(rmax.x - kPad - rs.x, ImFloor(rmin.y + (h - rs.y) * 0.5f)),
+                    IM_COL32(120, 120, 120, 255), right);
+    }
+    return hov;
+}
+
 static void DrawGamePanel(HWND hwnd)
 {
     DrawChrome(hwnd);
@@ -1374,45 +1541,129 @@ static void DrawGamePanel(HWND hwnd)
     const ImVec2 s = ImGui::GetWindowSize();
     const float dt = ImGui::GetIO().DeltaTime;
 
-    static float s_row_hover[kTargetCount] = {};
-    static float s_row_lit[kTargetCount] = {};
+    static float s_tab_hover[2] = {}, s_tab_lit[2] = {};
+    static float s_row_hover[kTargetCount] = {}, s_row_lit[kTargetCount] = {};
+    static float s_plus_hover = 0.0f;
     static float s_btn_hover = 0.0f;
     static float s_btn_press = 0.0f;
 
     const float rounding = kRounding;
     const float row_h = kItemH;
     const float btn_h = kItemH;
+    const bool lclick = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
 
-    const ImVec2 box_min(p.x + kPad, p.y + kBandH + kPad);
+    const char* tab_names[2] = { "github", "local" };
+    const float tab_y = p.y + kBandH + kPad;
+    const float tab_w = ImFloor((s.x - kPad * 2.0f - kGap) * 0.5f);
+    for (int t = 0; t < 2; ++t)
+    {
+        const float x = t == 0 ? p.x + kPad : p.x + s.x - kPad - tab_w;
+        const ImVec2 tmin(x, tab_y), tmax(x + tab_w, tab_y + kTabH);
+        const bool hov = !g_settings_open && ImGui::IsMouseHoveringRect(tmin, tmax, false);
+        s_tab_hover[t] = Approach(s_tab_hover[t], hov ? 1.0f : 0.0f, 18.0f, dt);
+        s_tab_lit[t] = Approach(s_tab_lit[t], g_tab == t ? 1.0f : 0.0f, 14.0f, dt);
+
+        dl->AddRectFilled(tmin, tmax, IM_COL32(25, 25, 25, 255), rounding);
+        dl->AddRect(tmin, tmax, IM_COL32(50, 50, 50, 100), rounding);
+        FadedLine(dl, tmin.x, tmax.y - 1.0f, tab_w, s_tab_lit[t]);
+        const ImVec2 ts = g_font_bold->CalcTextSizeA(g_font_bold->FontSize, FLT_MAX, 0.0f, tab_names[t]);
+        dl->AddText(g_font_bold, g_font_bold->FontSize, ImVec2(ImFloor(x + (tab_w - ts.x) * 0.5f), ImFloor(tab_y + (kTabH - ts.y) * 0.5f)),
+                    TextCol(s_tab_hover[t], s_tab_lit[t]), tab_names[t]);
+        if (hov && lclick)
+            g_tab = t;
+    }
+
+    const ImVec2 box_min(p.x + kPad, tab_y + kTabH + kGap);
     const ImVec2 box_max(p.x + s.x - kPad, box_min.y + kPad * 2.0f + row_h * (float)kTargetCount + kGap * (float)(kTargetCount - 1));
     dl->AddRectFilled(box_min, box_max, IM_COL32(15, 15, 15, 255), rounding);
     dl->AddRect(box_min, box_max, IM_COL32(50, 50, 50, 100), rounding);
 
-    for (int i = 0; i < kTargetCount; ++i)
+    auto slot = [&](int i, ImVec2& rmin, ImVec2& rmax)
     {
-        const ImVec2 rmin(box_min.x + kPad, box_min.y + kPad + (float)i * (row_h + kGap));
-        const ImVec2 rmax(box_max.x - kPad, rmin.y + row_h);
-        const bool hov = !g_settings_open && ImGui::IsMouseHoveringRect(rmin, rmax, false);
+        rmin = ImVec2(box_min.x + kPad, box_min.y + kPad + (float)i * (row_h + kGap));
+        rmax = ImVec2(box_max.x - kPad, rmin.y + row_h);
+    };
 
-        s_row_hover[i] = Approach(s_row_hover[i], hov ? 1.0f : 0.0f, 18.0f, dt);
-        s_row_lit[i] = Approach(s_row_lit[i], i == g_target ? 1.0f : 0.0f, 14.0f, dt);
+    if (g_tab == 0)
+    {
+        for (int i = 0; i < kTargetCount; ++i)
+        {
+            ImVec2 rmin, rmax;
+            slot(i, rmin, rmax);
+            if (DrawRow(dl, rmin, rmax, s_row_hover[i], s_row_lit[i], i == g_target, kTargets[i].label, ReleaseLabel(i)) && lclick)
+                g_target = i;
+        }
+    }
+    else if (g_local.empty())
+    {
+        const bool hov = !g_settings_open && ImGui::IsMouseHoveringRect(box_min, box_max, false);
+        s_plus_hover = Approach(s_plus_hover, hov ? 1.0f : 0.0f, 18.0f, dt);
+        const int v = (int)(90.0f + 165.0f * s_plus_hover);
+        DrawPlus(dl, ImVec2((box_min.x + box_max.x) * 0.5f, (box_min.y + box_max.y) * 0.5f), ImFloor(S(9.0f)), IM_COL32(v, v, v, 255));
+        if (hov && lclick)
+            AddLocalDll(hwnd);
+    }
+    else
+    {
+        // rows = dlls + plus row; scrolls once more than kTargetCount rows. right-click row = remove
+        static std::vector<float> s_lhover, s_llit;
+        static float s_scroll = 0.0f, s_scroll_to = 0.0f;
+        const int n = (int)g_local.size();
+        s_lhover.resize(n + 1);
+        s_llit.resize(n + 1);
 
-        dl->AddRectFilled(rmin, rmax, IM_COL32(25, 25, 25, 255), rounding);
-        dl->AddRect(rmin, rmax, IM_COL32(50, 50, 50, 100), rounding);
-        FadedLine(dl, rmin.x, rmax.y - 1.0f, rmax.x - rmin.x, s_row_lit[i]);
+        const float step = row_h + kGap;
+        const float max_scroll = ImMax(0.0f, step * (float)(n + 1 - kTargetCount));
+        if (!g_settings_open && ImGui::IsMouseHoveringRect(box_min, box_max, false))
+            s_scroll_to -= ImGui::GetIO().MouseWheel * step;
+        s_scroll_to = ImClamp(s_scroll_to, 0.0f, max_scroll);
+        s_scroll = ImClamp(Approach(s_scroll, s_scroll_to, 18.0f, dt), 0.0f, max_scroll);
 
-        const char* label = kTargets[i].label;
-        const ImVec2 ls = g_font_bold->CalcTextSizeA(g_font_bold->FontSize, FLT_MAX, 0.0f, label);
-        dl->AddText(g_font_bold, g_font_bold->FontSize, ImVec2(rmin.x + kPad, ImFloor(rmin.y + (row_h - ls.y) * 0.5f)),
-                    TextCol(s_row_hover[i], s_row_lit[i]), label);
+        ImGui::PushClipRect(ImVec2(box_min.x + 1.0f, box_min.y + 1.0f), ImVec2(box_max.x - 1.0f, box_max.y - 1.0f), true);
+        int remove = -1;
+        for (int i = 0; i <= n; ++i)
+        {
+            ImVec2 rmin, rmax;
+            slot(i, rmin, rmax);
+            rmin.y = ImFloor(rmin.y - s_scroll);
+            rmax.y = rmin.y + row_h;
+            if (rmax.y < box_min.y || rmin.y > box_max.y)
+                continue;
+            if (i == n)
+            {
+                if (DrawRow(dl, rmin, rmax, s_lhover[n], s_llit[n], false, nullptr, nullptr, true) && lclick)
+                {
+                    AddLocalDll(hwnd);
+                    s_scroll_to = FLT_MAX; // clamped next frame -> bottom
+                }
+                const int v = (int)(90.0f + 165.0f * s_lhover[n]);
+                DrawPlus(dl, ImVec2((rmin.x + rmax.x) * 0.5f, (rmin.y + rmax.y) * 0.5f), ImFloor(S(5.0f)), IM_COL32(v, v, v, 255));
+                continue;
+            }
+            const std::string label = FileName(g_local[i].path, true);
+            if (DrawRow(dl, rmin, rmax, s_lhover[i], s_llit[i], i == g_local_sel, label.c_str(), g_local[i].exe.c_str(), true))
+            {
+                if (lclick) g_local_sel = i;
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) remove = i;
+            }
+        }
+        ImGui::PopClipRect();
 
-        const char* date = ReleaseLabel(i);
-        const ImVec2 ds = g_font_ui->CalcTextSizeA(g_font_ui->FontSize, FLT_MAX, 0.0f, date);
-        dl->AddText(g_font_ui, g_font_ui->FontSize, ImVec2(rmax.x - kPad - ds.x, ImFloor(rmin.y + (row_h - ds.y) * 0.5f)),
-                    IM_COL32(120, 120, 120, 255), date);
+        if (max_scroll > 0.0f)
+        {
+            const float track_top = box_min.y + kPad, track_h = box_max.y - kPad - track_top;
+            const float bar_h = ImMax(S(10.0f), track_h * track_h / (track_h + max_scroll));
+            const float bar_y = ImFloor(track_top + (track_h - bar_h) * (s_scroll / max_scroll));
+            const float bx = ImFloor(box_max.x - kPad * 0.5f);
+            dl->AddRectFilled(ImVec2(bx - 1.0f, bar_y), ImVec2(bx + 1.0f, bar_y + bar_h), IM_COL32(90, 90, 90, 255), 1.0f);
+        }
 
-        if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-            g_target = i;
+        if (remove >= 0)
+        {
+            g_local.erase(g_local.begin() + remove);
+            g_local_sel = ImClamp(g_local_sel - (g_local_sel > remove ? 1 : 0), 0, ImMax(0, (int)g_local.size() - 1));
+            SaveSettings();
+        }
     }
 
     const ImVec2 bmin(p.x + kPad, box_max.y + kPad);
@@ -1433,14 +1684,19 @@ static void DrawGamePanel(HWND hwnd)
                 ImVec2(ImFloor(bmin.x + (bmax.x - bmin.x - bs.x) * 0.5f), ImFloor(bmin.y + (btn_h - bs.y) * 0.5f)),
                 TextCol(0.4f + 0.6f * s_btn_hover, s_btn_press), btn_text);
 
-    if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !g_injecting && !g_closing)
+    const bool can_inject = g_tab == 0 || g_local_sel < (int)g_local.size();
+    if (hov && lclick && can_inject && !g_injecting && !g_closing)
     {
+        if (g_tab == 0)
+            g_job = { g_target, "", kTargets[g_target].exe, kTargets[g_target].label };
+        else
+            g_job = { -1, g_local[g_local_sel].path, Widen(g_local[g_local_sel].exe), FileName(g_local[g_local_sel].path, true) };
         g_injecting = true;
         g_inject_err[0] = 0;
         g_inject_stage = "downloading";
         g_inject_ok_at = 0.0f;
         InterlockedExchange(&g_inject_state, 1);
-        HANDLE thread = ::CreateThread(nullptr, 0, InjectionWorkerThread, (LPVOID)(INT_PTR)g_target, 0, nullptr);
+        HANDLE thread = ::CreateThread(nullptr, 0, InjectionWorkerThread, nullptr, 0, nullptr);
         if (thread) CloseHandle(thread);
         else
         {
