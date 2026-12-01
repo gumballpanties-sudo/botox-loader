@@ -112,15 +112,14 @@ namespace
         return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
     }
 
-    // local slot stores a folder: pick the newest *.dll in it fresh each inject,
-    // so a rebuilt dll is loaded without re-adding. a plain file path passes through.
-    bool ResolveLocalDll(const char* src, char* out, size_t cap)
+    // local slot stores a dll path (old cfgs: a folder). pick newest *.dll in that
+    // folder fresh each inject, so a rebuilt dll is loaded without re-adding.
+    bool ResolveLocalDll(const char* path, char* out, size_t cap)
     {
+        char src[MAX_PATH * 2];
+        lstrcpynA(src, path, sizeof(src));
         if (!IsDir(src))
-        {
-            lstrcpynA(out, src, (int)cap);
-            return true;
-        }
+            if (char* slash = strrchr(src, '\\')) *slash = 0;
 
         char glob[MAX_PATH * 2];
         snprintf(glob, sizeof(glob), "%s\\*.dll", src);
@@ -1488,8 +1487,7 @@ static void AddLocalDll(HWND hwnd)
     char dll[MAX_PATH]{}, exe[MAX_PATH]{};
     if (!PickFile(hwnd, "dll\0*.dll\0", "pick dll", dll, MAX_PATH)) return;
     if (!PickFile(hwnd, "game exe\0*.exe\0", "pick game exe to inject into", exe, MAX_PATH)) return;
-    // store dll's dir; worker loads newest dll there each inject
-    if (char* slash = strrchr(dll, '\\')) *slash = 0;
+    // store full path for label; worker loads newest dll in its dir each inject
     g_local.push_back({ dll, FileName(exe, false) });
     g_local_sel = (int)g_local.size() - 1;
     SaveSettings();
