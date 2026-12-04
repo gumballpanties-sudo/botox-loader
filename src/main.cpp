@@ -1156,6 +1156,9 @@ static bool g_scale_dirty = false;
 static int g_target = 0;
 static int g_tab = 0;
 static int g_local_sel = 0;
+static std::string g_pick_dll;          // non-empty = local box asks for target exe name
+static char g_pick_exe[MAX_PATH] = {};
+static bool g_pick_focus = false;
 
 // filled by ui before worker starts; ui does not touch it while g_injecting
 struct inject_job_t
@@ -1482,14 +1485,53 @@ static bool PickFile(HWND hwnd, const char* filter, const char* title, char* out
     return ok;
 }
 
+// target exe typed next in local box
+static void BeginPick(const char* dll)
+{
+    g_tab = 1;
+    g_pick_dll = dll;
+    g_pick_exe[0] = 0;
+    g_pick_focus = true;
+}
+
 static void AddLocalDll(HWND hwnd)
 {
-    char dll[MAX_PATH]{}, exe[MAX_PATH]{};
-    if (!PickFile(hwnd, "dll\0*.dll\0", "pick dll", dll, MAX_PATH)) return;
-    if (!PickFile(hwnd, "game exe\0*.exe\0", "pick game exe to inject into", exe, MAX_PATH)) return;
-    // store full path for label; worker loads newest dll in its dir each inject
-    g_local.push_back({ dll, FileName(exe, false) });
+    char dll[MAX_PATH]{};
+    if (PickFile(hwnd, "dll\0*.dll\0", "pick dll", dll, MAX_PATH))
+        BeginPick(dll);
+}
+
+// explorer drag-drop: first .dll dropped starts pick
+static void OnDropFiles(HWND hwnd, HDROP drop)
+{
+    char path[MAX_PATH]{};
+    const UINT count = DragQueryFileA(drop, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < count && !g_injecting && !g_closing; ++i)
+    {
+        if (!DragQueryFileA(drop, i, path, MAX_PATH)) continue;
+        const size_t len = strlen(path);
+        if (len < 4 || _stricmp(path + len - 4, ".dll") != 0) continue;
+        g_settings_open = false;
+        BeginPick(path);
+        ::SetForegroundWindow(hwnd); // so typing goes to input, not explorer
+        break;
+    }
+    DragFinish(drop);
+}
+
+static bool PickHasExe() { return g_pick_exe[strspn(g_pick_exe, " ")] != 0; }
+
+// store typed exe for g_pick_dll. full dll path kept; worker loads newest dll in its dir each inject
+static void SavePick()
+{
+    std::string exe = g_pick_exe;
+    const size_t a = exe.find_first_not_of(' '), b = exe.find_last_not_of(' ');
+    if (a == std::string::npos) return;
+    exe = FileName(exe.substr(a, b - a + 1), false); // pasted full path -> basename
+    if (exe.find('.') == std::string::npos) exe += ".exe";
+    g_local.push_back({ g_pick_dll, exe });
     g_local_sel = (int)g_local.size() - 1;
+    g_pick_dll.clear();
     SaveSettings();
 }
 
@@ -1571,6 +1613,10 @@ static void DrawGamePanel(HWND hwnd)
             g_tab = t;
     }
 
+    if (!g_settings_open && ImGui::IsKeyPressed(ImGuiKey_Escape))
+        g_pick_dll.clear();
+    const bool picking = g_tab == 1 && !g_pick_dll.empty();
+
     const ImVec2 box_min(p.x + kPad, tab_y + kTabH + kGap);
     const ImVec2 box_max(p.x + s.x - kPad, box_min.y + kPad * 2.0f + row_h * (float)kTargetCount + kGap * (float)(kTargetCount - 1));
     dl->AddRectFilled(box_min, box_max, IM_COL32(15, 15, 15, 255), rounding);
@@ -1592,6 +1638,35 @@ static void DrawGamePanel(HWND hwnd)
                 g_target = i;
         }
     }
+    else if (picking)
+    {
+        // slot 0 = picked dll, slot 1 = type target exe. enter / add saves, esc / cancel aborts
+        static float s_dll_hover = 0.0f, s_dll_lit = 0.0f, s_in_hover = 0.0f, s_in_lit = 0.0f;
+        ImVec2 rmin, rmax;
+        slot(0, rmin, rmax);
+        DrawRow(dl, rmin, rmax, s_dll_hover, s_dll_lit, false, FileName(g_pick_dll, true).c_str(), "dll");
+        slot(1, rmin, rmax);
+        DrawRow(dl, rmin, rmax, s_in_hover, s_in_lit, true, nullptr, nullptr);
+
+        ImGui::PushFont(g_font_ui);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(kPad, ImFloor((row_h - g_font_ui->FontSize) * 0.5f)));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, IM_COL32(120, 120, 120, 255));
+        ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, AccentCol(0.4f));
+        ImGui::SetCursorScreenPos(rmin);
+        ImGui::SetNextItemWidth(rmax.x - rmin.x);
+        if (g_pick_focus)
+        {
+            ImGui::SetKeyboardFocusHere();
+            g_pick_focus = false;
+        }
+        if (ImGui::InputTextWithHint("##exe", "process name, eg csgo.exe", g_pick_exe, sizeof(g_pick_exe), ImGuiInputTextFlags_EnterReturnsTrue))
+            SavePick();
+        ImGui::PopStyleColor(4);
+        ImGui::PopStyleVar();
+        ImGui::PopFont();
+    }
     else if (g_local.empty())
     {
         const bool hov = !g_settings_open && ImGui::IsMouseHoveringRect(box_min, box_max, false);
@@ -1606,7 +1681,11 @@ static void DrawGamePanel(HWND hwnd)
         // rows = dlls + plus row; scrolls once more than kTargetCount rows. right-click row = remove
         static std::vector<float> s_lhover, s_llit;
         static float s_scroll = 0.0f, s_scroll_to = 0.0f;
+        static int s_last_n = -1;
         const int n = (int)g_local.size();
+        if (s_last_n >= 0 && n > s_last_n)
+            s_scroll_to = FLT_MAX; // new dll added -> clamped below to bottom
+        s_last_n = n;
         s_lhover.resize(n + 1);
         s_llit.resize(n + 1);
 
@@ -1630,10 +1709,7 @@ static void DrawGamePanel(HWND hwnd)
             if (i == n)
             {
                 if (DrawRow(dl, rmin, rmax, s_lhover[n], s_llit[n], false, nullptr, nullptr, true) && lclick)
-                {
                     AddLocalDll(hwnd);
-                    s_scroll_to = FLT_MAX; // clamped next frame -> bottom
-                }
                 const int v = (int)(90.0f + 165.0f * s_lhover[n]);
                 DrawPlus(dl, ImVec2((rmin.x + rmax.x) * 0.5f, (rmin.y + rmax.y) * 0.5f), ImFloor(S(5.0f)), IM_COL32(v, v, v, 255));
                 continue;
@@ -1676,14 +1752,19 @@ static void DrawGamePanel(HWND hwnd)
     dl->AddRect(bmin, bmax, IM_COL32(50, 50, 50, 100), rounding);
     FadedLine(dl, bmin.x, bmax.y - 1.0f, bmax.x - bmin.x, s_btn_hover);
 
-    const char* btn_text = "inject";
+    const char* btn_text = picking ? (PickHasExe() ? "add" : "cancel") : "inject";
     const ImVec2 bs = g_font_bold->CalcTextSizeA(g_font_bold->FontSize, FLT_MAX, 0.0f, btn_text);
     dl->AddText(g_font_bold, g_font_bold->FontSize,
                 ImVec2(ImFloor(bmin.x + (bmax.x - bmin.x - bs.x) * 0.5f), ImFloor(bmin.y + (btn_h - bs.y) * 0.5f)),
                 TextCol(0.4f + 0.6f * s_btn_hover, s_btn_press), btn_text);
 
     const bool can_inject = g_tab == 0 || g_local_sel < (int)g_local.size();
-    if (hov && lclick && can_inject && !g_injecting && !g_closing)
+    if (hov && lclick && picking)
+    {
+        if (PickHasExe()) SavePick();
+        else g_pick_dll.clear();
+    }
+    else if (hov && lclick && can_inject && !g_injecting && !g_closing)
     {
         if (g_tab == 0)
             g_job = { g_target, "", kTargets[g_target].exe, kTargets[g_target].label };
@@ -2041,6 +2122,9 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SYSCOMMAND:
         if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
         break;
+    case WM_DROPFILES:
+        OnDropFiles(hWnd, (HDROP)wParam);
+        return 0;
     case WM_CLOSE:
         RequestClose();
         return 0;
@@ -2078,6 +2162,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 
     ::SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
     ApplyWindowShape(hwnd, false);
+
+    // loader runs elevated; UIPI drops explorer's (non-admin) drag msgs unless allowed. 0x0049 = WM_COPYGLOBALDATA
+    ::ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ::ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    ::ChangeWindowMessageFilterEx(hwnd, 0x0049, MSGFLT_ALLOW, nullptr);
+    ::DragAcceptFiles(hwnd, TRUE);
 
     for (int i = 0; i < kTargetCount; ++i)
         if (HANDLE t = ::CreateThread(nullptr, 0, ReleaseInfoThread, (LPVOID)(INT_PTR)i, 0, nullptr))
