@@ -38,8 +38,6 @@ namespace
     constexpr DWORD kProcessAccess = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
         PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ;
 
-    constexpr const char* kBotoxDllName = "botox.dll";
-
     struct target_t
     {
         const char*    label;
@@ -47,14 +45,15 @@ namespace
         const wchar_t* exe;
         const char*    bin_subdir;
         bool           manual_map;
+        const char*    dll;
     };
 
     constexpr target_t kTargets[] =
     {
-        { "botox csgo",     "gumballpanties-sudo/botox",     L"csgo.exe",     "",    true  },
-        { "botox cs2", "gumballpanties-sudo/botox-cs2", L"cs2.exe", "cs2", false },
-        { "botox tf2", "gumballpanties-sudo/botox-tf2", L"tf_win64.exe", "tf2", false },
-        { "botox css", "gumballpanties-sudo/botox-css", L"cstrike_win64.exe", "css", false },
+        { "botox csgo",     "gumballpanties-sudo/botox",     L"csgo.exe",     "",    true,  "botox.dll" },
+        { "botox cs2", "gumballpanties-sudo/botox-cs2", L"cs2.exe", "cs2", false, "botox-cs2.dll" },
+        { "botox tf2", "gumballpanties-sudo/botox-tf2", L"tf_win64.exe", "tf2", false, "botox.dll" },
+        { "botox css", "gumballpanties-sudo/botox-css", L"cstrike_win64.exe", "css", false, "botox.dll" },
     };
     constexpr int kTargetCount = (int)(sizeof(kTargets) / sizeof(kTargets[0]));
 
@@ -196,14 +195,14 @@ namespace
         return ok;
     }
 
-    release_state FetchRelease(const char* repo, release::asset_info& out)
+    release_state FetchRelease(const target_t& target, release::asset_info& out)
     {
         out = {};
         HINTERNET hInternet = InternetOpenA("botox-loader/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
         if (!hInternet) return kRelOffline;
 
         char url[256];
-        snprintf(url, sizeof(url), "https://api.github.com/repos/%s/releases/latest", repo);
+        snprintf(url, sizeof(url), "https://api.github.com/repos/%s/releases/latest", target.repo);
 
         DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_DONT_CACHE | INTERNET_FLAG_SECURE |
                       INTERNET_FLAG_IGNORE_CERT_CN_INVALID | INTERNET_FLAG_IGNORE_CERT_DATE_INVALID;
@@ -229,7 +228,7 @@ namespace
 
         if (status == 404) return kRelMissing;
         if (status != 200) return kRelOffline;
-        return release::find_asset(json, kBotoxDllName, out) ? kRelOk : kRelMissing;
+        return release::find_asset(json, target.dll, out) ? kRelOk : kRelMissing;
     }
 
     bool DownloadToFile(const char* url, const char* out_path)
@@ -301,10 +300,10 @@ namespace
         }
 
         char cached[MAX_PATH * 2]{};
-        snprintf(cached, sizeof(cached), "%s\\%s", bin, kBotoxDllName);
+        snprintf(cached, sizeof(cached), "%s\\%s", bin, target.dll);
 
         release::asset_info info;
-        const release_state rs = FetchRelease(target.repo, info);
+        const release_state rs = FetchRelease(target, info);
         const bool got_sha = rs == kRelOk && info.sha256.size() == 64;
         const char* latest_sha = info.sha256.c_str();
         const bool have_cache = FileHasData(cached) && ValidPeFile(cached);
@@ -331,7 +330,7 @@ namespace
         if (rs == kRelOk && info.url.rfind("https://", 0) == 0)
             lstrcpynA(url, info.url.c_str(), (int)sizeof(url));
         else
-            snprintf(url, sizeof(url), "https://github.com/%s/releases/latest/download/%s", target.repo, kBotoxDllName);
+            snprintf(url, sizeof(url), "https://github.com/%s/releases/latest/download/%s", target.repo, target.dll);
 
         char part[MAX_PATH * 2 + 8]{};
         snprintf(part, sizeof(part), "%s.part", cached);
@@ -1183,7 +1182,7 @@ static DWORD WINAPI ReleaseInfoThread(LPVOID param)
 {
     const int i = (int)(INT_PTR)param;
     release::asset_info info;
-    const release_state rs = FetchRelease(kTargets[i].repo, info);
+    const release_state rs = FetchRelease(kTargets[i], info);
     if (rs == kRelOk)
         lstrcpynA(g_release_date[i], release::short_date(info.updated_at).c_str(), (int)sizeof(g_release_date[i]));
     InterlockedExchange(&g_release_state[i], rs);
