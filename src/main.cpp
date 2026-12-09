@@ -52,6 +52,7 @@ namespace
     constexpr target_t kTargets[] =
     {
         { "botox csgo",     "gumballpanties-sudo/botox",     L"csgo.exe",     "",    true  },
+        { "botox cs2", "gumballpanties-sudo/botox-cs2", L"cs2.exe", "cs2", false },
         { "botox tf2", "gumballpanties-sudo/botox-tf2", L"tf_win64.exe", "tf2", false },
         { "botox css", "gumballpanties-sudo/botox-css", L"cstrike_win64.exe", "css", false },
     };
